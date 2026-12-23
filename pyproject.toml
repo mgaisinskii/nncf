@@ -303,3 +303,6 @@ skips = [
     "B614", # pytorch_load
     "B615", # huggingface_unsafe_download
 ]
+
+[dependency-groups]
+dev = ["mypy>=2.5.0"]

@@ -7,6 +7,7 @@ endif
 GENERAL_PYTEST_ARGS := $(NUM_WORKERS_ARG) -ra --durations=30
 CMD_INSTALL := uv pip install
 CMD_PYTEST := python -m pytest
+LIMIT ?= 100
 
 ###############################################################################
 # Common part
@@ -108,3 +109,14 @@ install-pre-commit:
 
 pre-commit:
 	pre-commit run -a
+
+
+###############################################################################
+# llama evaluation
+###############################################################################
+
+eval-llama:
+	lm_eval --model openvino --model_args pretrained=llama --limit $(LIMIT) --tasks hellaswag --device cpu
+
+eval-compressed:
+	lm_eval --model openvino --model_args pretrained=llama-compressed --limit $(LIMIT) --tasks hellaswag --device cpu
