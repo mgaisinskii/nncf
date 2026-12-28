@@ -139,3 +139,5 @@ compressed_graph.dot
 original_graph.dot
 tests/post_training/**/*memory_logs
 double_compressed_model
+llama
+llama_compressed

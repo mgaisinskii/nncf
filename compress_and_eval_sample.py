@@ -8,7 +8,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
+
 
 import numpy as np
 import openvino as ov
@@ -17,30 +17,24 @@ from openvino import opset13 as opset
 import nncf
 from nncf.parameters import CompressWeightsMode
 from nncf.quantization.algorithms.weight_compression.weight_lowering import WeightCompressionConfig
-from nncf.quantization.algorithms.weight_compression.weight_lowering import float_quantize_dequantize_weight
 from nncf.quantization.algorithms.weight_compression.weight_lowering import integer_quantize_dequantize_weight
 from nncf.tensor import Tensor
 
 
-def get_ov_model(weights_data):
+def get_ov_model(weights_data: np.ndarray) -> ov.Model:
     input_node = opset.parameter(weights_data.shape, dtype=np.float32, name="input")
     w = opset.constant(weights_data)
-
     out_node = opset.matmul(input_node, w, transpose_a=False, transpose_b=True)
 
     result = opset.result(out_node, name="Result")
-    result.get_output_tensor(0).set_names(set(["Result"]))
-    model = ov.Model([result], [input_node])
-
-    return model
+    result.get_output_tensor(0).set_names({"Result"})
+    return ov.Model([result], [input_node])
 
 
-def get_compressed_decompressed_ov_weights(weights_data, compression_config):
+def get_compressed_decompressed_ov_weights(
+    weights_data: np.ndarray, compression_config: WeightCompressionConfig, output_dir: str = "double_compressed_model"
+) -> np.ndarray:
     model = get_ov_model(weights_data)
-    os.makedirs("double_compressed_model", exist_ok=True)
-    if not os.path.exists("double_compressed_model/openvino_model_fp32.xml"):
-        ov.save_model(model, "double_compressed_model/openvino_model_fp32.xml", compress_to_fp16=False)
-    # Apply compression based on the mode
     model = nncf.compress_weights(
         model,
         mode=compression_config.mode,
@@ -50,22 +44,26 @@ def get_compressed_decompressed_ov_weights(weights_data, compression_config):
 
     ov.save_model(
         model,
-        f"double_compressed_model/openvino_model_{compression_config.mode}_{compression_config.group_size}.xml",
+        f"{output_dir}/openvino_model_{compression_config.mode}_{compression_config.group_size}.xml",
         compress_to_fp16=False,
     )
 
-    model = ov.compile_model(model, "CPU")
-
+    compiled_model = ov.compile_model(model, "CPU")
     input_data = np.eye(weights_data.shape[0], dtype=np.float32)
-
-    out = model(input_data)
+    out = compiled_model(input_data)
     return np.transpose(out[0])
 
 
-def run_compression_and_estimate_error(run_ov_sample=False):
-    weights = np.random.randn(512, 512).astype(np.float32)
+def run_compression_and_estimate_error():
+    np.random.seed(42)
+    weights_np = np.random.randn(512, 512).astype(np.float32)
+    weights = Tensor(weights_np)
 
-    weights = Tensor(weights)
+    threshold = 0.001
+    print(f"  Weights below {threshold}: {np.sum(np.abs(weights_np) < threshold)}")
+
+    output_dir = "double_compressed_model"
+
     configs = [
         WeightCompressionConfig(mode=CompressWeightsMode.INT4_SYM, group_size=128),
         WeightCompressionConfig(mode=CompressWeightsMode.INT4_ASYM, group_size=256),
@@ -73,32 +71,44 @@ def run_compression_and_estimate_error(run_ov_sample=False):
         WeightCompressionConfig(mode=CompressWeightsMode.DC_INT4_ASYM, group_size=256),
     ]
 
+    eps = 1e-8
     for config in configs:
-        if config.is_integer:
-            quantized_dequantized, _ = integer_quantize_dequantize_weight(
-                weights, config, reduction_axes=1, return_compressed_weight=True
-            )
-        else:
-            quantized_dequantized, _ = float_quantize_dequantize_weight(
-                weights, config, reduction_axes=1, return_compressed_weight=True
-            )
+        quantized_dequantized, compressed_weight = integer_quantize_dequantize_weight(
+            weights, config, reduction_axes=1, return_compressed_weight=True
+        )
+        y_pred = quantized_dequantized.reshape(weights.shape).data
+        mre = np.mean(np.abs((weights_np - y_pred) / (weights_np + eps)))
+        rmse = np.sqrt(np.mean((weights_np - y_pred) ** 2))
 
-        quantized_dequantized = quantized_dequantized.reshape(weights.shape)
+        ov_out = get_compressed_decompressed_ov_weights(weights_np, config, output_dir)
+        ov_mre = np.mean(np.abs((weights_np - ov_out) / (weights_np + eps)))
 
-        eps = 1e-8
-        y_true = weights.data
-        y_pred = quantized_dequantized.data
-        mre = np.mean(np.abs((y_true - y_pred) / (y_true + eps)))
+        if config.mode == CompressWeightsMode.INT4_ASYM:
+            # compressed_weights = weight / scale
+            # if zero_point is not None:
+            #   compressed_weights += zero_point.astype(weight.dtype)
+            # the inversion formula is x = (q - zp) \cdot \delta, thus the min number that can be represented is
+            # -zp * \delta and the max is (2^{bits} - 1 - zp) * \delta
+            #
+            zp = compressed_weight.zero_point.data.squeeze(-1)
+            scale = compressed_weight.scale.data.squeeze(-1)
+            min_repr = -(zp * scale)
+            max_repr = (2**config.num_bits - 1 - zp) * scale
 
-        print(f"\tConfig: {config.mode}, Mean Relative Error:\n", mre)
-        if run_ov_sample:
-            ov_out = get_compressed_decompressed_ov_weights(weights.data, config)
-            ov_mre = np.mean(np.abs((weights.data - ov_out) / (weights.data + 1e-8)))
-            print(f"\tConfig: {config.mode}, OV Mean Relative Error:\n", ov_mre)
-        print("\t" + "-" * 50)
+            print("Min representable mean:", min_repr.mean())
+            print("Max representable mean:", max_repr.mean())
+
+            # TODO(_): look for which elements the highest relative error occurs.
+            # As AI hypothesizes the error is accumulated for the elements with
+            # absolute value being close to zero as the zero cannot be
+            # precisely represented with double quantization
+
+        print(f"Config: {config.mode} (group_size={config.group_size})")
+        print(f"  Direct MRE: {mre:.6f}")
+        print(f"  Direct RMSE: {rmse:.6f}")
+        print(f"  OV     MRE: {ov_mre:.6f}")
+        print("-" * 50)
 
 
 if __name__ == "__main__":
-    for i in range(2):
-        print(f"===Iteration {i + 1} run.===")
-        run_compression_and_estimate_error(i == 0)
+    run_compression_and_estimate_error()
