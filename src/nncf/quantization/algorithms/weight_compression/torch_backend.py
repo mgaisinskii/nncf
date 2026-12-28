@@ -68,6 +68,8 @@ from nncf.torch.node_utils import get_activation_channel_axis as get_activation_
 from nncf.torch.quantization.ignored_patterns import create_rope
 from nncf.torch.quantization.ignored_patterns import create_sam_pe
 from nncf.torch.quantization.layers import QUANTIZATION_MODULES
+from nncf.torch.quantization.layers import DCINT4AsymmetricWeightsDecompressor
+from nncf.torch.quantization.layers import DCINT4SymmetricWeightsDecompressor
 from nncf.torch.quantization.layers import INT4AsymmetricWeightsDecompressor
 from nncf.torch.quantization.layers import INT4SymmetricWeightsDecompressor
 from nncf.torch.quantization.layers import INT8AsymmetricWeightsDecompressor
@@ -414,6 +416,24 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
                 result_shape=weight_shape,
                 result_dtype=weight_dtype,
             )
+        elif compression_config.mode == CompressWeightsMode.DC_INT4_SYM:
+            decompressor = DCINT4SymmetricWeightsDecompressor(
+                scale=compressed_weight.scale.data,
+                subscale=compressed_weight.subscale.data,
+                compressed_weight_shape=compressed_weight.tensor.shape,
+                result_shape=weight_shape,
+                result_dtype=weight_dtype,
+            )
+        elif compression_config.mode == CompressWeightsMode.DC_INT4_ASYM:
+            decompressor = DCINT4AsymmetricWeightsDecompressor(
+                scale=compressed_weight.scale.data,
+                subscale=compressed_weight.subscale.data,
+                min_scale=compressed_weight.min_scale.data,
+                submin=compressed_weight.submin.data,
+                compressed_weight_shape=compressed_weight.tensor.shape,
+                result_shape=weight_shape,
+                result_dtype=weight_dtype,
+            )
 
         # pack tensor
         packed_tensor = decompressor.pack_weight(compressed_weight.tensor.data)
@@ -453,11 +473,11 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
         model = model.model
 
         transformation_layout = TransformationLayout()
-
         is_all_8bit = all(
             wc_params.compression_config.num_bits == 8
             for wc_params in getattr(weight_compression_parameters, "sequence", weight_compression_parameters)
         )
+
         for wc_params in weight_compression_parameters:
             compression_config = wc_params.compression_config
             if compression_config.mode in [

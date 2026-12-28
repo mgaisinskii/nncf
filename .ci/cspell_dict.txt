@@ -519,3 +519,6 @@ yscale
 yujie
 yury
 zfnet
+dequantization
+requantizing
+GGUF

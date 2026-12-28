@@ -44,7 +44,6 @@ from nncf.quantization.advanced_parameters import convert_to_dict_recursively
 from nncf.quantization.algorithms.algorithm import Algorithm
 from nncf.quantization.algorithms.weight_compression.awq import AWQ
 from nncf.quantization.algorithms.weight_compression.config import FIXED_GROUP_SIZE_MODES
-from nncf.quantization.algorithms.weight_compression.config import INT8_MODES
 from nncf.quantization.algorithms.weight_compression.config import WeightCompressionParameters
 from nncf.quantization.algorithms.weight_compression.config import get_default_group_size
 from nncf.quantization.algorithms.weight_compression.constants import CB4_QUANTILES
@@ -64,6 +63,8 @@ from nncf.tensor.definitions import TensorDataType
 TModel = TypeVar("TModel")
 TTensor = TypeVar("TTensor")
 
+INT8_MODES = [CompressWeightsMode.INT8_ASYM, CompressWeightsMode.INT8_SYM]
+NON_INT8_MODES = [mode for mode in CompressWeightsMode if mode not in INT8_MODES]
 SUPPORTED_DATA_TYPES = [
     TensorDataType.float16,
     TensorDataType.bfloat16,
@@ -346,7 +347,36 @@ def check_user_compression_configuration(
             f"Supported modes are: {[e.value for e in GroupSizeFallbackMode]}."
         )
         raise nncf.ValidationError(msg)
-    validate_fixed_group_size(mode, group_size, advanced_parameters)
+    if mode in [
+        CompressWeightsMode.MXFP4,
+        CompressWeightsMode.MXFP8_E4M3,
+        CompressWeightsMode.NVFP4,
+        CompressWeightsMode.DC_INT4_SYM,
+        CompressWeightsMode.DC_INT4_ASYM,
+    ]:
+        if mode in [CompressWeightsMode.MXFP4, CompressWeightsMode.MXFP8_E4M3] and group_size not in [None, 32]:
+            msg = f"MXFP4 and MXFP8_E4M3 types only support group size of 32, group size of {group_size} is given"
+            raise nncf.ValidationError(msg)
+
+        if mode == CompressWeightsMode.NVFP4 and group_size not in [None, 16]:
+            msg = f"NVFP4 type only supports group size of 16, group size of {group_size} is given"
+            raise nncf.ValidationError(msg)
+
+        if mode == CompressWeightsMode.DC_INT4_SYM and group_size not in [None, 128]:
+            msg = f"DC_INT4_SYM type only supports group size of 128, group size of {group_size} is given"
+            raise nncf.ValidationError(msg)
+
+        if mode == CompressWeightsMode.DC_INT4_ASYM and group_size not in [None, 256]:
+            msg = f"DC_INT4_ASYM type only supports group size of 256, group size of {group_size} is given"
+            raise nncf.ValidationError(msg)
+
+        if advanced_parameters and advanced_parameters.group_size_fallback_mode is GroupSizeFallbackMode.ADJUST:
+            msg = (
+                "MXFP4, MXFP8_E4M3, NVFP4, DC_INT4_SYM and DC_INT4_ASYM types do not support the group size"
+                f" fallback mode {advanced_parameters.group_size_fallback_mode.value}."
+                " Please use other group size fallback mode."
+            )
+            raise nncf.ValidationError(msg)
 
 
 class WeightCompression(Algorithm):
@@ -713,30 +743,26 @@ class WeightCompression(Algorithm):
 
     def validate_group_size(
         self,
-        weight_params: list[WeightCompressionParameters],
+        ratio_defining_params: list[WeightCompressionParameters],
     ) -> None:
         """
         Validates that the configured group size is divisible by the reduction channel size for all weights.
 
-        :param weight_params: Information about weights to validate. Typically, the weights that are used for
-            calculating ratio between primary and backup precisions.
+        :param ratio_defining_params: Information about weights that are used for calculating ratio between primary and
+            backup precisions.
         """
-        # Check if group size is valid for each weight in weight_params
+        # Check if group size is valid for each weight in ratio_defining_params
         failed_nodes = []
-        for w_params in weight_params:
+        for w_params in ratio_defining_params:
             if w_params.compression_config is None or w_params.compression_config.group_size == -1:
                 continue
-            group_size = w_params.compression_config.group_size
             reduction_channel_size, _ = get_reduction_channel_size(w_params.weight_shape, w_params.reduction_axes)
-            if reduction_channel_size % group_size != 0:
-                failed_nodes.append((w_params.node_with_weight.node_name, reduction_channel_size, group_size))
+            if reduction_channel_size % w_params.compression_config.group_size != 0:
+                failed_nodes.append((w_params.node_with_weight.node_name, reduction_channel_size))
         if len(failed_nodes) > 0:
-            names = "\n\t".join(
-                f'"{name}" (channel size: {channel_size}, group size: {group_size})'
-                for name, channel_size, group_size in failed_nodes
-            )
+            names = "\n\t".join(f'"{name}" (channel size: {channel_size})' for name, channel_size in failed_nodes)
             msg = (
-                "Failed to apply group-wise quantization with the requested group size value.\n"
+                f"Failed to apply group-wise quantization with group size value {self._group_size}.\n"
                 "Ensure that the group size is divisible by the channel size, "
                 "or consider setting `group_size_fallback_mode` to IGNORE or ADJUST. Failed nodes:\n\t" + names
             )
@@ -761,33 +787,26 @@ class WeightCompression(Algorithm):
     def _handle_ignore_group_size_fallback(
         self,
         all_weight_params: list[WeightCompressionParameters],
-        target_weight_params: list[WeightCompressionParameters],
+        ratio_defining_params: list[WeightCompressionParameters],
         skipped_weight_params: list[WeightCompressionParameters],
-        group_sizes: dict[str, int],
     ) -> tuple[list[WeightCompressionParameters], list[WeightCompressionParameters], list[WeightCompressionParameters]]:
         """
-        Removes nodes that cannot be quantized with the requested group size from the lists of weight parameters.
-
-        :param all_weight_params: List of all weight parameters that can be compressed.
-        :param target_weight_params: List of weight parameters to check.
-        :param skipped_weight_params: List of weight parameters that are not compressed.
-        :param group_sizes: A dictionary mapping weight names to the requested group size values.
-        :return: The updated tuple of all, target and skipped weight compression parameters.
+        Removes nodes that cannot be quantized with the specified group size from the lists of weight parameters.
         """
+        if self._group_size == -1:
+            return all_weight_params, ratio_defining_params, skipped_weight_params
+
         nodes_to_exclude = {}
-        for w_params in target_weight_params:
-            group_size = group_sizes[w_params.weight_name]
-            if group_size == -1:
-                continue
+        for w_params in ratio_defining_params:
             reduction_channel_size, _ = get_reduction_channel_size(w_params.weight_shape, w_params.reduction_axes)
-            if reduction_channel_size % group_size != 0:
+            if reduction_channel_size % self._group_size != 0:
                 nodes_to_exclude[w_params.node_with_weight.node_name] = w_params.weight_shape
                 skipped_weight_params.append(dataclasses.replace(w_params, compression_config=None))
 
         if nodes_to_exclude:
-            target_weight_params = [
+            ratio_defining_params = [
                 w_params
-                for w_params in target_weight_params
+                for w_params in ratio_defining_params
                 if w_params.node_with_weight.node_name not in nodes_to_exclude
             ]
             all_weight_params = [
@@ -797,42 +816,36 @@ class WeightCompression(Algorithm):
             ]
 
             nncf_logger.warning(
-                "Group-wise quantization with the requested group size can't be applied to some nodes. "
+                f"Group-wise quantization with group size {self._group_size} can't be applied to some nodes. "
                 "They will be ignored and kept with original precision.\n"
                 "Consider changing group size value or setting group size fallback parameter to ADJUST, which enables "
                 "automatic adjustment to smaller group size values."
             )
 
-        return all_weight_params, target_weight_params, skipped_weight_params
+        return all_weight_params, ratio_defining_params, skipped_weight_params
 
     def _handle_adjust_group_size_fallback(
-        self, weight_params: list[WeightCompressionParameters], group_sizes: dict[str, int]
+        self, weight_params: list[WeightCompressionParameters]
     ) -> tuple[list[WeightCompressionParameters], dict[str, int]]:
         """
-        Calculates adjusted group size for weight parameters that cannot be quantized with the requested group size.
-
+        Calculates adjusted group size for weight parameters that cannot be quantized with the specified group size.
         :param weight_params: List of weight parameters to process.
-        :param group_sizes: A dictionary mapping weight names to the requested group size values.
         :return: A tuple containing two elements:
-            - A list of weight parameters that can be quantized with the requested or adjusted group size.
+            - A list of weight parameters that can be quantized with the specified or adjusted group size.
             - A dictionary mapping weight names to their group size values.
         """
+        if self._group_size == -1:
+            return weight_params, {w_params.weight_name: self._group_size for w_params in weight_params}
+
         group_size_values = {}
         valid_weight_params = []
         invalid_weight_params = []
         adjusted_weight_params = []
         for w_params in weight_params:
-            group_size = group_sizes[w_params.weight_name]
-            # get_reduction_channel_size() raises for weights with several reduction axes (e.g. of convolutions),
-            # while per-channel quantization does not need the channel size
-            if group_size == -1:
-                valid_weight_params.append(w_params)
-                group_size_values[w_params.weight_name] = group_size
-                continue
             reduction_channel_size, _ = get_reduction_channel_size(w_params.weight_shape, w_params.reduction_axes)
-            if reduction_channel_size % group_size == 0:
+            if reduction_channel_size % self._group_size == 0:
                 valid_weight_params.append(w_params)
-                group_size_values[w_params.weight_name] = group_size
+                group_size_values[w_params.weight_name] = self._group_size
                 continue
 
             # The maximal power of two that divides reduction_channel_size
