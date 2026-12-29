@@ -12,6 +12,7 @@
 
 import numpy as np
 import openvino as ov
+import pandas as pd
 from openvino import opset13 as opset
 
 import nncf
@@ -54,13 +55,13 @@ def get_compressed_decompressed_ov_weights(
     return np.transpose(out[0])
 
 
-def run_compression_and_estimate_error():
+def run_compression_and_estimate_error(mu=0):
     np.random.seed(42)
-    weights_np = np.random.randn(512, 512).astype(np.float32)
+    weights_np = np.random.normal(loc=mu, size=(512, 512)).astype(np.float32)
     weights = Tensor(weights_np)
 
     threshold = 0.001
-    print(f"  Weights below {threshold}: {np.sum(np.abs(weights_np) < threshold)}")
+    print(f"Abs Weights below {threshold}: {np.sum(np.abs(weights_np) < threshold)}")
 
     output_dir = "double_compressed_model"
 
@@ -72,6 +73,10 @@ def run_compression_and_estimate_error():
     ]
 
     eps = 1e-8
+    mode_list = []
+    mre_dir_list = []
+    rmse_dir_ist = []
+    mre_ov_list = []
     for config in configs:
         quantized_dequantized, compressed_weight = integer_quantize_dequantize_weight(
             weights, config, reduction_axes=1, return_compressed_weight=True
@@ -89,7 +94,7 @@ def run_compression_and_estimate_error():
             #   compressed_weights += zero_point.astype(weight.dtype)
             # the inversion formula is x = (q - zp) \cdot \delta, thus the min number that can be represented is
             # -zp * \delta and the max is (2^{bits} - 1 - zp) * \delta
-            #
+
             zp = compressed_weight.zero_point.data.squeeze(-1)
             scale = compressed_weight.scale.data.squeeze(-1)
             min_repr = -(zp * scale)
@@ -98,17 +103,22 @@ def run_compression_and_estimate_error():
             print("Min representable mean:", min_repr.mean())
             print("Max representable mean:", max_repr.mean())
 
-            # TODO(_): look for which elements the highest relative error occurs.
-            # As AI hypothesizes the error is accumulated for the elements with
-            # absolute value being close to zero as the zero cannot be
-            # precisely represented with double quantization
+            # decompressed_weight = tensor.astype(TensorDataType.int32) - zero_point
+            # zero can be represented exactly as zero_point in Z. Thus
+            # for the values close to zero MRE is approximately 1
+            # scale * subscale * tensor - min_scale * submin
+            # so since scale and min_scale are fp16 the left summand cannot match the right one exactly
 
-        print(f"Config: {config.mode} (group_size={config.group_size})")
-        print(f"  Direct MRE: {mre:.6f}")
-        print(f"  Direct RMSE: {rmse:.6f}")
-        print(f"  OV     MRE: {ov_mre:.6f}")
-        print("-" * 50)
+        mode_list.append(f"{config.mode} (group_size={config.group_size})")
+        mre_dir_list.append(f"{mre:.6f}")
+        rmse_dir_ist.append(f"{rmse:.6f}")
+        mre_ov_list.append(f"{ov_mre:.6f}")
+    df = pd.DataFrame(
+        {"Config": mode_list, "MRE direct": mre_dir_list, "RMSE direct": rmse_dir_ist, "MRE OV": mre_ov_list}
+    )
+    print(df.to_markdown(index=False))
 
 
 if __name__ == "__main__":
     run_compression_and_estimate_error()
+    run_compression_and_estimate_error(mu=5)
