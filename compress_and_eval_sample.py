@@ -10,6 +10,7 @@
 # limitations under the License.
 
 
+import matplotlib.pyplot as plt
 import numpy as np
 import openvino as ov
 import pandas as pd
@@ -55,9 +56,7 @@ def get_compressed_decompressed_ov_weights(
     return np.transpose(out[0])
 
 
-def run_compression_and_estimate_error(mu=0):
-    np.random.seed(42)
-    weights_np = np.random.normal(loc=mu, size=(512, 512)).astype(np.float32)
+def run_compression_and_estimate_error(weights_np, mu=0):
     weights = Tensor(weights_np)
 
     threshold = 0.001
@@ -77,6 +76,9 @@ def run_compression_and_estimate_error(mu=0):
     mre_dir_list = []
     rmse_dir_ist = []
     mre_ov_list = []
+
+    dc_asym_error = []
+    dc_asym_params = {}
     for config in configs:
         quantized_dequantized, compressed_weight = integer_quantize_dequantize_weight(
             weights, config, reduction_axes=1, return_compressed_weight=True
@@ -108,6 +110,13 @@ def run_compression_and_estimate_error(mu=0):
             # for the values close to zero MRE is approximately 1
             # scale * subscale * tensor - min_scale * submin
             # so since scale and min_scale are fp16 the left summand cannot match the right one exactly
+        elif config.mode == CompressWeightsMode.DC_INT4_ASYM:
+            dc_asym_error = np.abs((weights_np - y_pred) / (weights_np + eps))
+            dc_asym_params["scale"] = np.array((compressed_weight.scale * compressed_weight.subscale).data)
+            dc_asym_params["zero_point"] = np.array(
+                (compressed_weight.submin * compressed_weight.min_scale / dc_asym_params["scale"]).data
+            )
+            dc_asym_params["sub"] = np.array((compressed_weight.submin * compressed_weight.min_scale).data)
 
         mode_list.append(f"{config.mode} (group_size={config.group_size})")
         mre_dir_list.append(f"{mre:.6f}")
@@ -117,8 +126,53 @@ def run_compression_and_estimate_error(mu=0):
         {"Config": mode_list, "MRE direct": mre_dir_list, "RMSE direct": rmse_dir_ist, "MRE OV": mre_ov_list}
     )
     print(df.to_markdown(index=False))
+    return weights_np, dc_asym_error, dc_asym_params
 
 
 if __name__ == "__main__":
-    run_compression_and_estimate_error()
-    run_compression_and_estimate_error(mu=5)
+    np.random.seed(42)
+    mu = 3
+    weights_normal_center = np.random.normal(loc=0, size=(512, 512)).astype(np.float32)
+    weights_normal_offset = weights_normal_center + mu
+    # sliced groups get the exact same arrays
+    weights_linspace_center = np.tile(np.linspace(-3, 3, 32, dtype=np.float32), 8).reshape(1, 256).repeat(256, axis=0)
+    # for the offset of 3 (min = 0, so the zero clipping does not affect the submin)
+    # the scale difference is zero which shows the translation invariance
+    weights_linspace_offset = weights_linspace_center + 3
+
+    weights_center, dc_asym_error_center, dc_asym_params_center = run_compression_and_estimate_error(
+        weights_normal_center
+    )
+    weights_offset, dc_asym_error_offset, dc_asym_params_offset = run_compression_and_estimate_error(
+        weights_normal_offset, mu=mu
+    )
+
+    for weights, error, params, mean, lim in [
+        (weights_center, dc_asym_error_center, dc_asym_params_center, 0, 0.01),
+        (weights_offset, dc_asym_error_offset, dc_asym_params_offset, mu, 1),
+    ]:
+        plt.scatter(
+            weights.flatten(),
+            error.flatten(),
+            s=1,
+        )
+        plt.xlim((-lim + mean, lim + mean))
+        plt.title(f"$\\mathcal{{N}}({mean}, 1)$")
+        plt.ylabel("MRE")
+        plt.xlabel("Weight")
+        plt.savefig(f"diagnostics_mu_{mean}.png")
+        plt.close()
+
+    scale_center = dc_asym_params_center["scale"]
+    zp_center = dc_asym_params_center["zero_point"]
+    sub = dc_asym_params_center["sub"]
+    print("Mean dequantized zero (floor zp):", np.mean(np.floor(zp_center) * scale_center - sub))
+    print("Mean dequantized zero (ceil zp):", np.mean(np.ceil(zp_center) * scale_center - sub))
+    print(
+        "Mean effective scale shift (MAD):",
+        np.mean(np.abs(dc_asym_params_center["scale"] - dc_asym_params_offset["scale"])),
+    )
+    print(
+        "Mean effective scale (mu=0):",
+        np.mean(dc_asym_params_center["scale"]),
+    )
