@@ -28,6 +28,8 @@ FIXED_GROUP_SIZE_MODES = {
     CompressWeightsMode.MXFP4: 32,
     CompressWeightsMode.MXFP8_E4M3: 32,
     CompressWeightsMode.NVFP4: 16,
+    CompressWeightsMode.DC_INT4_SYM: 128,
+    CompressWeightsMode.DC_INT4_ASYM: 256,
 }
 PER_CHANNEL_BY_DEFAULT_MODES = [
     *INT8_MODES,

@@ -428,8 +428,7 @@ class PTWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
             decompressor = DCINT4AsymmetricWeightsDecompressor(
                 scale=compressed_weight.scale.data,
                 subscale=compressed_weight.subscale.data,
-                min_scale=compressed_weight.min_scale.data,
-                submin=compressed_weight.submin.data,
+                zero_point=compressed_weight.zero_point.data,
                 compressed_weight_shape=compressed_weight.tensor.shape,
                 result_shape=weight_shape,
                 result_dtype=weight_dtype,

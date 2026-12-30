@@ -433,11 +433,7 @@ def decompress_double_symmetric(input: torch.Tensor, scale: torch.Tensor, subsca
 
 
 def decompress_double_asymmetric(
-    input: torch.Tensor,
-    scale: torch.Tensor,
-    subscale: torch.Tensor,
-    min_scale: torch.Tensor,
-    submin: torch.Tensor,
+    input: torch.Tensor, scale: torch.Tensor, subscale: torch.Tensor, zero_point: torch.Tensor
 ) -> torch.Tensor:
     """
     Decompress the double asymmetrically quantized input tensor.
@@ -451,10 +447,9 @@ def decompress_double_asymmetric(
     """
     input = input.type(dtype=scale.dtype)
     subscale = subscale.type(dtype=scale.dtype)
-    min_scale = min_scale.type(dtype=scale.dtype)
-    submin = submin.type(dtype=scale.dtype)
+    zero_point = zero_point.type(dtype=scale.dtype)
 
-    return input * subscale * scale - submin * min_scale
+    return (input - zero_point) * subscale * scale
 
 
 def pack_uint4(tensor: torch.Tensor) -> torch.Tensor:

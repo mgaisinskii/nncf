@@ -400,18 +400,16 @@ def test_dc_int4_asymmetric_weights_decompressor():
     compressed_weight = torch.arange(16, dtype=torch.uint8).reshape(1, 1, 1, 16).expand(1, 1, 8, 16)
     scale = torch.tensor([[[[0.5]]]], dtype=torch.float16)
     subscale = torch.arange(8, dtype=torch.float16).reshape(1, 1, 8, 1)
-    min_scale = torch.tensor([[[[0.25]]]], dtype=torch.float16)
-    submin = torch.arange(8, dtype=torch.float16).reshape(1, 1, 8, 1)
+    zero_point = torch.arange(8, dtype=torch.uint8).reshape(1, 1, 8, 1)
     decompressor = DCINT4AsymmetricWeightsDecompressor(
         scale=scale,
         subscale=subscale,
-        min_scale=min_scale,
-        submin=submin,
+        zero_point=zero_point,
         compressed_weight_shape=compressed_weight.shape,
     )
 
     result = decompressor(decompressor.pack_weight(compressed_weight))
-    expected = compressed_weight.to(torch.float16) * subscale * scale - submin * min_scale
+    expected = (compressed_weight.to(torch.float16) - zero_point.to(torch.float16)) * subscale * scale
 
     torch.testing.assert_close(result, expected)
 

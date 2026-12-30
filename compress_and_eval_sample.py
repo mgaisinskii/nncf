@@ -56,7 +56,7 @@ def get_compressed_decompressed_ov_weights(
     return np.transpose(out[0])
 
 
-def run_compression_and_estimate_error(weights_np, mu=0):
+def run_compression_and_estimate_error(weights_np):
     weights = Tensor(weights_np)
 
     threshold = 0.001
@@ -90,33 +90,10 @@ def run_compression_and_estimate_error(weights_np, mu=0):
         ov_out = get_compressed_decompressed_ov_weights(weights_np, config, output_dir)
         ov_mre = np.mean(np.abs((weights_np - ov_out) / (weights_np + eps)))
 
-        if config.mode == CompressWeightsMode.INT4_ASYM:
-            # compressed_weights = weight / scale
-            # if zero_point is not None:
-            #   compressed_weights += zero_point.astype(weight.dtype)
-            # the inversion formula is x = (q - zp) \cdot \delta, thus the min number that can be represented is
-            # -zp * \delta and the max is (2^{bits} - 1 - zp) * \delta
-
-            zp = compressed_weight.zero_point.data.squeeze(-1)
-            scale = compressed_weight.scale.data.squeeze(-1)
-            min_repr = -(zp * scale)
-            max_repr = (2**config.num_bits - 1 - zp) * scale
-
-            print("Min representable mean:", min_repr.mean())
-            print("Max representable mean:", max_repr.mean())
-
-            # decompressed_weight = tensor.astype(TensorDataType.int32) - zero_point
-            # zero can be represented exactly as zero_point in Z. Thus
-            # for the values close to zero MRE is approximately 1
-            # scale * subscale * tensor - min_scale * submin
-            # so since scale and min_scale are fp16 the left summand cannot match the right one exactly
-        elif config.mode == CompressWeightsMode.DC_INT4_ASYM:
+        if config.mode == CompressWeightsMode.DC_INT4_ASYM:
             dc_asym_error = np.abs((weights_np - y_pred) / (weights_np + eps))
             dc_asym_params["scale"] = np.array((compressed_weight.scale * compressed_weight.subscale).data)
-            dc_asym_params["zero_point"] = np.array(
-                (compressed_weight.submin * compressed_weight.min_scale / dc_asym_params["scale"]).data
-            )
-            dc_asym_params["sub"] = np.array((compressed_weight.submin * compressed_weight.min_scale).data)
+            dc_asym_params["zero_point"] = np.array(compressed_weight.zero_point.data)
 
         mode_list.append(f"{config.mode} (group_size={config.group_size})")
         mre_dir_list.append(f"{mre:.6f}")
@@ -136,15 +113,13 @@ if __name__ == "__main__":
     weights_normal_offset = weights_normal_center + mu
     # sliced groups get the exact same arrays
     weights_linspace_center = np.tile(np.linspace(-3, 3, 32, dtype=np.float32), 8).reshape(1, 256).repeat(256, axis=0)
-    # for the offset of 3 (min = 0, so the zero clipping does not affect the submin)
-    # the scale difference is zero which shows the translation invariance
     weights_linspace_offset = weights_linspace_center + 3
 
     weights_center, dc_asym_error_center, dc_asym_params_center = run_compression_and_estimate_error(
         weights_normal_center
     )
     weights_offset, dc_asym_error_offset, dc_asym_params_offset = run_compression_and_estimate_error(
-        weights_normal_offset, mu=mu
+        weights_normal_offset
     )
 
     for weights, error, params, mean, lim in [
@@ -163,16 +138,5 @@ if __name__ == "__main__":
         plt.savefig(f"diagnostics_mu_{mean}.png")
         plt.close()
 
-    scale_center = dc_asym_params_center["scale"]
-    zp_center = dc_asym_params_center["zero_point"]
-    sub = dc_asym_params_center["sub"]
-    print("Mean dequantized zero (floor zp):", np.mean(np.floor(zp_center) * scale_center - sub))
-    print("Mean dequantized zero (ceil zp):", np.mean(np.ceil(zp_center) * scale_center - sub))
-    print(
-        "Mean effective scale shift (MAD):",
-        np.mean(np.abs(dc_asym_params_center["scale"] - dc_asym_params_offset["scale"])),
-    )
-    print(
-        "Mean effective scale (mu=0):",
-        np.mean(dc_asym_params_center["scale"]),
-    )
+    print("Centered normal mean zero point", dc_asym_params_center["zero_point"].mean())
+    print("Offset normal mean zero point", dc_asym_params_offset["zero_point"].mean())

@@ -555,14 +555,13 @@ def do_dc_int4_asymmetric_quantization(
     """
     Quantizes 256-weight blocks with eight asymmetric 32-weight subgroups.
 
-    Dequantization is scale * subscale * tensor - min_scale * submin. Primary
-    scales are rounded to FP16 before quantization; subscale and submin are UINT6.
+    Dequantization is scale * subscale * (tensor - zero_point). Primary
+    scales are rounded to FP16 before quantization; subscale is UINT6.
 
     :param weight: Original weights, or grouped weights when reduction_axes is None.
     :param config: DC_INT4_ASYM configuration with group size 256.
     :param reduction_axes: Reduction axis, or None for already grouped weights.
     :param precomputed_scale: Optional primary scale, with a singleton group reduction axis.
-    :param precomputed_min_scale: Optional primary minimum scale with the same shape.
     :return: UINT4 weights and their hierarchical dequantization parameters.
     """
     if config.mode != CompressWeightsMode.DC_INT4_ASYM or config.group_size != 256:
@@ -585,7 +584,6 @@ def do_dc_int4_asymmetric_quantization(
     minimum = fns.minimum(fns.min(weight, axis=reduction_axis + 1, keepdims=True), 0.0)
     maximum = fns.maximum(fns.max(weight, axis=reduction_axis + 1, keepdims=True), 0.0)
     subgroup_scale = (maximum - minimum) / 15.0
-    subgroup_min = -minimum
 
     def primary_scale(values: Tensor, precomputed: Tensor | None) -> Tensor:
         scale = fns.max(values, axis=reduction_axis, keepdims=True) / 63.0
@@ -599,18 +597,17 @@ def do_dc_int4_asymmetric_quantization(
         return scale.astype(TensorDataType.float16).astype(TensorDataType.float32)
 
     scale = primary_scale(subgroup_scale, precomputed_scale)
-    min_scale = primary_scale(subgroup_min, precomputed_min_scale)
     subscale = fns.clip(fns.round(subgroup_scale / scale), 0, 63).astype(TensorDataType.uint8)
-    submin = fns.clip(fns.round(subgroup_min / min_scale), 0, 63).astype(TensorDataType.uint8)
     effective_scale = scale * subscale
     safe_scale = fns.where(effective_scale == 0, 1.0, effective_scale)
-    quantized = fns.clip(fns.round((weight + min_scale * submin) / safe_scale), 0, 15)
+    # zero point is effectively uint4 since subgroup_scale = (maximum - minimum) / 15.0, so assuming maximum >= 0,
+    # which is the case in the current implementation -minimum / safe_scale = -minimum / ((maximum - minimum) / 15.0)
+    # <= -minimum / (-minimum / 15.0) = 15
+    # subgroup_scale ≈ scale * subscale
+    zero_point = fns.clip(fns.round(-minimum / safe_scale), 0, 15).astype(TensorDataType.uint8)
+    quantized = fns.clip(fns.round((weight + safe_scale * zero_point) / safe_scale), 0, 15)
     return CompressedWeight(
-        tensor=quantized.astype(TensorDataType.uint8),
-        scale=scale,
-        subscale=subscale,
-        min_scale=min_scale,
-        submin=submin,
+        tensor=quantized.astype(TensorDataType.uint8), scale=scale, subscale=subscale, zero_point=zero_point
     )
 
 

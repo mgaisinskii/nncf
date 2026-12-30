@@ -340,6 +340,17 @@ class OVWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
                 compressed_weight.tensor, compression_dtype, name=const_node_name
             )
             converted_const = opset.convert(compressed_const, ov.Type.f16)
+
+            # zero point
+            zero_point_const = create_ov_const_from_tensor(
+                compressed_weight.zero_point, compression_dtype, name=f"{const_node_name}/zero_point"
+            )
+            zero_point_const = opset.convert(zero_point_const, ov.Type.f16)
+            converted_const = opset.subtract(
+                converted_const, zero_point_const, name=f"{const_node_name}/zero_point/subtract"
+            )
+
+            # subscale
             subscale_const = create_ov_const_from_tensor(
                 compressed_weight.subscale, ov.Type.u6, name=f"{const_node_name}/subscale"
             )
@@ -417,16 +428,6 @@ class OVWeightCompressionAlgoBackend(WeightCompressionAlgoBackend):
             scale_const,
             name=f"{const_node_name}/fq_weights_{weight_port_id}",
         )
-
-        if compression_config.mode == CompressWeightsMode.DC_INT4_ASYM:
-            submin_const = create_ov_const_from_tensor(
-                compressed_weight.submin, ov.Type.u6, name=f"{const_node_name}/submin"
-            )
-            min_scale_const = create_ov_const_from_tensor(
-                compressed_weight.min_scale, ov.Type.f16, name=f"{const_node_name}/min_scale"
-            )
-            minimum = opset.multiply(opset.convert(submin_const, ov.Type.f16), min_scale_const)
-            mul = opset.subtract(mul, minimum, name=f"{const_node_name}/dequantized_minimum_{weight_port_id}")
 
         if compression_config.group_size != -1:
             mul = opset.reshape(mul, output_shape=original_shape, special_zero=False)

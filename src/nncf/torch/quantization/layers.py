@@ -1481,8 +1481,7 @@ class DCINT4AsymmetricWeightsDecompressor(BaseWeightsDecompressor):
         self,
         scale: torch.Tensor,
         subscale: torch.Tensor,
-        min_scale: torch.Tensor,
-        submin: torch.Tensor,
+        zero_point: torch.Tensor,
         compressed_weight_shape: tuple[int, ...],
         result_shape: tuple[int, ...] | None = None,
         result_dtype: torch.dtype | None = None,
@@ -1502,11 +1501,10 @@ class DCINT4AsymmetricWeightsDecompressor(BaseWeightsDecompressor):
             msg = "Subscale values are not in [0, 63]."
             raise ValueError(msg)
         self.register_buffer("_subscale", subscale.type(dtype=torch.float16))
-        self.register_buffer("_min_scale", min_scale.type(dtype=torch.float16))
-        if torch.any((submin < 0) | (submin > 63)):
-            msg = "Submin values are not in [0, 63]."
+        self.register_buffer("_zero_point", zero_point.type(dtype=torch.float16))
+        if torch.any((zero_point < 0) | (zero_point > 15)):
+            msg = "Zero point values are not in [0, 15]."
             raise ValueError(msg)
-        self.register_buffer("_submin", submin.type(dtype=torch.float16))
 
         self.compressed_weight_shape = compressed_weight_shape
         self.result_shape = result_shape
@@ -1526,7 +1524,7 @@ class DCINT4AsymmetricWeightsDecompressor(BaseWeightsDecompressor):
         x = unpack_uint4(x)
         x = x.reshape(self.compressed_weight_shape)
 
-        result = decompress_double_asymmetric(x, self._scale, self._subscale, self._min_scale, self._submin)
+        result = decompress_double_asymmetric(x, self._scale, self._subscale, self._zero_point)
         result = result.reshape(self.result_shape) if self.result_shape is not None else result
         result = result.type(dtype=self.result_dtype) if self.result_dtype is not None else result
         return result
