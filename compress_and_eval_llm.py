@@ -10,7 +10,9 @@
 # limitations under the License.
 
 import gc
-from copy import deepcopy
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import as_completed
 
 import lm_eval
 import pandas as pd
@@ -24,14 +26,25 @@ import nncf
 from nncf.parameters import CompressWeightsMode
 from nncf.quantization.algorithms.weight_compression.weight_lowering import WeightCompressionConfig
 
-WORK_DEVICE = "cuda:0"
-
 # model ID, output directory raw
 models = [("Qwen/Qwen3-4B", "qwen"), ("meta-llama/Llama-3.2-3B", "llama")]
+devices = [f"cuda:{i}" for i in range(3)]
+
+_worker_device = None
+_worker_task_manager = None
 
 
-def load_model(model_id, output_dir):
-    device = WORK_DEVICE if torch.cuda.is_available() else "cpu"
+def _init_worker(device_queue):
+    global _worker_device, _worker_task_manager
+    _worker_device = device_queue.get()
+    if _worker_device.startswith("cuda:"):
+        torch.cuda.set_device(_worker_device)
+    _worker_task_manager = TaskManager()
+    # apparently the values for _worker_device and _worker_task_manager persist for each of the processes
+    # the ProcessPoolExecutor creates
+
+
+def load_model(model_id, output_dir, work_device):
     try:
         hf_model = AutoModelForCausalLM.from_pretrained(
             output_dir,
@@ -39,7 +52,7 @@ def load_model(model_id, output_dir):
             trust_remote_code=True,
             torch_dtype=torch.bfloat16,
             local_files_only=True,
-        ).to(device)
+        ).to(work_device)
         tokenizer = AutoTokenizer.from_pretrained(
             output_dir,
             trust_remote_code=True,
@@ -49,7 +62,7 @@ def load_model(model_id, output_dir):
     except OSError:
         hf_model = AutoModelForCausalLM.from_pretrained(
             model_id, use_cache=True, trust_remote_code=True, torch_dtype=torch.bfloat16
-        ).to(device)
+        ).to(work_device)
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
 
         hf_model.save_pretrained(output_dir)
@@ -100,6 +113,42 @@ def format_metrics(row_name, model_id, mode_str, group_size_str, metrics_dict):
     return row
 
 
+def eval_single(model_id, output_dir, device, config, task_manager=None):
+    if device is None:
+        device = _worker_device
+    if task_manager is None:
+        task_manager = _worker_task_manager or TaskManager()
+
+    hf_model, tokenizer = load_model(model_id, output_dir, device)
+    if config is not None:
+        mode_val = config.mode.value if hasattr(config.mode, "value") else str(config.mode)
+        group_size_str = config.group_size
+        hf_model = compress_model(hf_model, config.mode, config.group_size)
+    else:
+        mode_val = "RAW"
+        group_size_str = "-"
+
+    row_label = f"{model_id} + {mode_val} (gs={group_size_str})"
+
+    print(f"[{device}] === EVALUATE: {row_label} ===", flush=True)
+    comp_metrics = eval_wikitext(hf_model, tokenizer, task_manager)
+
+    row = format_metrics(
+        row_name=row_label,
+        model_id=model_id,
+        mode_str=mode_val,
+        group_size_str=group_size_str,
+        metrics_dict=comp_metrics,
+    )
+
+    # release the memory
+    del hf_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    return row
+
+
 if __name__ == "__main__":
     configs = [
         WeightCompressionConfig(mode=CompressWeightsMode.INT4_SYM, group_size=128),
@@ -108,54 +157,34 @@ if __name__ == "__main__":
         WeightCompressionConfig(mode=CompressWeightsMode.DC_INT4_ASYM, group_size=256),
     ]
 
-    task_manager = TaskManager()
-    table_rows = []
-
+    # Pre-cache models once in the main process to avoid disk race conditions across workers
     for model_id, output_dir in models:
-        hf_model, tokenizer = load_model(model_id, output_dir)
-
-        print(f"=== EVALUATE RAW: {model_id} ===")
-        raw_metrics = eval_wikitext(hf_model, tokenizer, task_manager)
-        table_rows.append(
-            format_metrics(
-                row_name=f"{model_id} (raw)",
-                model_id=model_id,
-                mode_str="RAW",
-                group_size_str="-",
-                metrics_dict=raw_metrics,
-            )
-        )
-
-        # move to RAM so that deepcopy works in RAM
-        hf_model.to("cpu")
+        model, tokenizer = load_model(model_id, output_dir, "cpu")
+        del model
         gc.collect()
-        torch.cuda.empty_cache()
 
-        for config in configs:
-            mode_val = config.mode.value if hasattr(config.mode, "value") else str(config.mode)
-            row_label = f"{model_id} + {mode_val} (gs={config.group_size})"
-            print(f"=== EVALUATE: {row_label} ===")
+    model_and_config = [(a, b) for a in models for b in configs]
 
-            # apparently NNCF mutates the original model
-            model_copy = deepcopy(hf_model).to(WORK_DEVICE)
-            compressed_model = compress_model(model_copy, config.mode, config.group_size)
-            comp_metrics = eval_wikitext(compressed_model, tokenizer, task_manager)
+    ctx = mp.get_context("spawn")
+    with mp.Manager() as manager:
+        device_queue = manager.Queue()
+        for dev in devices:
+            device_queue.put(dev)
 
-            table_rows.append(
-                format_metrics(
-                    row_name=row_label,
-                    model_id=model_id,
-                    mode_str=mode_val,
-                    group_size_str=config.group_size,
-                    metrics_dict=comp_metrics,
-                )
-            )
+        table_rows = []
+        with ProcessPoolExecutor(
+            max_workers=len(devices),
+            mp_context=ctx,
+            initializer=_init_worker,
+            initargs=(device_queue,),
+        ) as executor:
+            futures = [
+                executor.submit(eval_single, model_id, output_dir, None, config)
+                for (model_id, output_dir), config in model_and_config
+            ]
+            for future in as_completed(futures):
+                table_rows.append(future.result())
 
-            # release the memory
-            del compressed_model, model_copy
-            gc.collect()
-            torch.cuda.empty_cache()
-
-    df = pd.DataFrame(table_rows)
+    df = pd.DataFrame(table_rows).sort_values(by="Experiment", ignore_index=True)
     print(df.to_markdown(index=False))
     df.to_csv("eval_results.csv", index=False)

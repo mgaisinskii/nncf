@@ -1,11 +1,9 @@
 Experiment,Model,Mode,Group Size,name,sample_len,word_perplexity,byte_perplexity,bits_per_byte
-Qwen/Qwen3-4B (raw),Qwen/Qwen3-4B,RAW,-,wikitext,62,16.4439,1.6881,0.7554
-Qwen/Qwen3-4B + int4_sym (gs=128),Qwen/Qwen3-4B,int4_sym,128,wikitext,62,17.1233,1.7009,0.7663
-Qwen/Qwen3-4B + int4_asym (gs=256),Qwen/Qwen3-4B,int4_asym,256,wikitext,62,18.5533,1.7266,0.788
-Qwen/Qwen3-4B + dc_int4_sym (gs=128),Qwen/Qwen3-4B,dc_int4_sym,128,wikitext,62,18.1026,1.7187,0.7813
 Qwen/Qwen3-4B + dc_int4_asym (gs=256),Qwen/Qwen3-4B,dc_int4_asym,256,wikitext,62,17.2155,1.7026,0.7678
-meta-llama/Llama-3.2-3B (raw),meta-llama/Llama-3.2-3B,RAW,-,wikitext,62,9.534,1.5245,0.6083
-meta-llama/Llama-3.2-3B + int4_sym (gs=128),meta-llama/Llama-3.2-3B,int4_sym,128,wikitext,62,10.1704,1.543,0.6258
-meta-llama/Llama-3.2-3B + int4_asym (gs=256),meta-llama/Llama-3.2-3B,int4_asym,256,wikitext,62,10.2916,1.5465,0.629
-meta-llama/Llama-3.2-3B + dc_int4_sym (gs=128),meta-llama/Llama-3.2-3B,dc_int4_sym,128,wikitext,62,9.9534,1.5368,0.62
+Qwen/Qwen3-4B + dc_int4_sym (gs=128),Qwen/Qwen3-4B,dc_int4_sym,128,wikitext,62,18.1026,1.7187,0.7813
+Qwen/Qwen3-4B + int4_asym (gs=256),Qwen/Qwen3-4B,int4_asym,256,wikitext,62,18.5533,1.7266,0.788
+Qwen/Qwen3-4B + int4_sym (gs=128),Qwen/Qwen3-4B,int4_sym,128,wikitext,62,17.1233,1.7009,0.7663
 meta-llama/Llama-3.2-3B + dc_int4_asym (gs=256),meta-llama/Llama-3.2-3B,dc_int4_asym,256,wikitext,62,9.8771,1.5346,0.6179
+meta-llama/Llama-3.2-3B + dc_int4_sym (gs=128),meta-llama/Llama-3.2-3B,dc_int4_sym,128,wikitext,62,9.9534,1.5368,0.62
+meta-llama/Llama-3.2-3B + int4_asym (gs=256),meta-llama/Llama-3.2-3B,int4_asym,256,wikitext,62,10.2916,1.5465,0.629
+meta-llama/Llama-3.2-3B + int4_sym (gs=128),meta-llama/Llama-3.2-3B,int4_sym,128,wikitext,62,10.1704,1.543,0.6258
